@@ -18,7 +18,9 @@
 
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include "GPU3D_Tess.h"
+#include "Platform.h"
 
 namespace melonDS
 {
@@ -122,43 +124,61 @@ void Tessellator::GuardEdges(const std::vector<ShadowPolygon>& polys)
 {
     if (Tris.empty()) return;
 
-    // uniform grid over the triangles' bounding boxes
-    double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
-    double sumlen = 0;
-    for (const TVert& v : Verts)
-        for (int c = 0; c < 3; c++) { lo[c] = std::min(lo[c], v.Eye[c]); hi[c] = std::max(hi[c], v.Eye[c]); }
-    for (const TEdge& e : Edges) { double d[3]; Sub(d, e.EyeB, e.EyeA); sumlen += Len(d); }
-    double cell = std::max(sumlen / Edges.size(), 1.0);
-    int dim[3];
-    for (int c = 0; c < 3; c++)
+    // bounding volume hierarchy over the triangles (median split)
+    size_t n = Tris.size();
+    BoxLo.resize(n * 3); BoxHi.resize(n * 3); Cent.resize(n * 3);
+    Order.resize(n);
+    for (size_t i = 0; i < n; i++)
     {
-        dim[c] = (int)((hi[c] - lo[c]) / cell) + 1;
-        if (dim[c] > 128) dim[c] = 128;
+        Order[i] = (int)i;
+        for (int c = 0; c < 3; c++)
+        {
+            double a = Verts[Tris[i].V[0]].Eye[c], b = Verts[Tris[i].V[1]].Eye[c], d = Verts[Tris[i].V[2]].Eye[c];
+            BoxLo[i*3+c] = std::min(a, std::min(b, d));
+            BoxHi[i*3+c] = std::max(a, std::max(b, d));
+            Cent[i*3+c] = (a + b + d) / 3;
+        }
     }
-    double inv[3];
-    for (int c = 0; c < 3; c++) inv[c] = dim[c] / std::max(hi[c] - lo[c], 1.0);
-    auto cidx = [&](const double* p, int c) {
-        int i = (int)((p[c] - lo[c]) * inv[c]);
-        return i < 0 ? 0 : (i >= dim[c] ? dim[c] - 1 : i);
-    };
-    std::unordered_map<u32, std::vector<int>> grid;
-    for (size_t ti = 0; ti < Tris.size(); ti++)
+    Nodes.clear();
+    Nodes.reserve(n * 2);
+    // iterative build
+    struct Range { int node, begin, end; };
+    std::vector<Range> stack;
+    Nodes.push_back(BVHNode{});
+    stack.push_back({0, 0, (int)n});
+    while (!stack.empty())
     {
-        int mn[3] = {1 << 30, 1 << 30, 1 << 30}, mx[3] = {-1, -1, -1};
-        for (int k = 0; k < 3; k++)
+        Range r = stack.back(); stack.pop_back();
+        BVHNode nd;
+        for (int c = 0; c < 3; c++) { nd.Lo[c] = 1e30; nd.Hi[c] = -1e30; }
+        for (int i = r.begin; i < r.end; i++)
             for (int c = 0; c < 3; c++)
             {
-                int i = cidx(Verts[Tris[ti].V[k]].Eye, c);
-                mn[c] = std::min(mn[c], i); mx[c] = std::max(mx[c], i);
+                nd.Lo[c] = std::min(nd.Lo[c], BoxLo[Order[i]*3+c]);
+                nd.Hi[c] = std::max(nd.Hi[c], BoxHi[Order[i]*3+c]);
             }
-        for (int x = mn[0]; x <= mx[0]; x++)
-        for (int y = mn[1]; y <= mx[1]; y++)
-        for (int z = mn[2]; z <= mx[2]; z++)
-            grid[(u32)((x * 128 + y) * 128 + z)].push_back((int)ti);
+        if (r.end - r.begin <= 4)
+        {
+            nd.First = r.begin; nd.Count = r.end - r.begin; nd.Left = -1;
+            Nodes[r.node] = nd;
+            continue;
+        }
+        int axis = 0;
+        double ext[3] = {nd.Hi[0]-nd.Lo[0], nd.Hi[1]-nd.Lo[1], nd.Hi[2]-nd.Lo[2]};
+        if (ext[1] > ext[axis]) axis = 1;
+        if (ext[2] > ext[axis]) axis = 2;
+        int mid = (r.begin + r.end) / 2;
+        std::nth_element(Order.begin() + r.begin, Order.begin() + mid, Order.begin() + r.end,
+            [&](int a, int b) { return Cent[a*3+axis] < Cent[b*3+axis]; });
+        nd.Left = (int)Nodes.size(); nd.Count = 0;
+        Nodes[r.node] = nd;
+        Nodes.push_back(BVHNode{}); Nodes.push_back(BVHNode{});
+        stack.push_back({nd.Left, r.begin, mid});
+        stack.push_back({nd.Left + 1, mid, r.end});
     }
 
-    std::vector<u32> stamp(Tris.size(), 0);
-    u32 curStamp = 0;
+    std::vector<int> qs;
+    qs.reserve(64);
     for (TEdge& e : Edges)
     {
         const double* A = e.EyeA; const double* B = e.EyeB;
@@ -170,35 +190,37 @@ void Tessellator::GuardEdges(const std::vector<ShadowPolygon>& polys)
         }
         Sub(d, mid, lin);
         double bulge = Len(d);
-        if (bulge < 1.0) continue; // already straight
+        double elen; { double ab[3]; Sub(ab, B, A); elen = Len(ab); }
+        if (bulge < 1.0 || bulge < 0.01 * elen) continue; // straight enough to be harmless
         double radius = 1.5 * bulge + GuardMargin;
         double r2 = radius * radius;
-        curStamp++;
-        bool hit = false;
-        const double* probes[2] = {lin, mid};
-        for (const double* P : probes)
+        // one query around both probe points
+        double qlo[3], qhi[3];
+        for (int c = 0; c < 3; c++)
         {
-            double pl[3] = {P[0] - radius, P[1] - radius, P[2] - radius};
-            double ph[3] = {P[0] + radius, P[1] + radius, P[2] + radius};
-            for (int x = cidx(pl, 0); x <= cidx(ph, 0) && !hit; x++)
-            for (int y = cidx(pl, 1); y <= cidx(ph, 1) && !hit; y++)
-            for (int z = cidx(pl, 2); z <= cidx(ph, 2) && !hit; z++)
+            qlo[c] = std::min(lin[c], mid[c]) - radius;
+            qhi[c] = std::max(lin[c], mid[c]) + radius;
+        }
+        bool hit = false;
+        qs.clear(); qs.push_back(0);
+        while (!qs.empty() && !hit)
+        {
+            const BVHNode& nd = Nodes[qs.back()]; qs.pop_back();
+            if (nd.Lo[0] > qhi[0] || nd.Hi[0] < qlo[0] || nd.Lo[1] > qhi[1] || nd.Hi[1] < qlo[1] ||
+                nd.Lo[2] > qhi[2] || nd.Hi[2] < qlo[2]) continue;
+            if (nd.Left >= 0) { qs.push_back(nd.Left); qs.push_back(nd.Left + 1); continue; }
+            for (int k = nd.First; k < nd.First + nd.Count; k++)
             {
-                auto it = grid.find((u32)((x * 128 + y) * 128 + z));
-                if (it == grid.end()) continue;
-                for (int ti : it->second)
-                {
-                    if (stamp[ti] == curStamp) continue;
-                    stamp[ti] = curStamp;
-                    const TTri& o = Tris[ti];
-                    int w0 = Verts[o.V[0]].Weld, w1 = Verts[o.V[1]].Weld, w2 = Verts[o.V[2]].Weld;
-                    if (w0 == e.A || w1 == e.A || w2 == e.A || w0 == e.B || w1 == e.B || w2 == e.B)
-                        continue; // the edge's own fan
-                    if (PointTriDist2(P, Verts[o.V[0]].Eye, Verts[o.V[1]].Eye, Verts[o.V[2]].Eye) < r2)
-                    { hit = true; break; }
-                }
+                int ti = Order[k];
+                if (BoxLo[ti*3] > qhi[0] || BoxHi[ti*3] < qlo[0] || BoxLo[ti*3+1] > qhi[1] || BoxHi[ti*3+1] < qlo[1] ||
+                    BoxLo[ti*3+2] > qhi[2] || BoxHi[ti*3+2] < qlo[2]) continue;
+                const TTri& o = Tris[ti];
+                int w0 = Verts[o.V[0]].Weld, w1 = Verts[o.V[1]].Weld, w2 = Verts[o.V[2]].Weld;
+                if (w0 == e.A || w1 == e.A || w2 == e.A || w0 == e.B || w1 == e.B || w2 == e.B)
+                    continue; // the edge's own fan
+                const double* a = Verts[o.V[0]].Eye; const double* b = Verts[o.V[1]].Eye; const double* c = Verts[o.V[2]].Eye;
+                if (PointTriDist2(lin, a, b, c) < r2 || PointTriDist2(mid, a, b, c) < r2) { hit = true; break; }
             }
-            if (hit) break;
         }
         if (hit)
             for (int c = 0; c < 3; c++)
@@ -208,6 +230,11 @@ void Tessellator::GuardEdges(const std::vector<ShadowPolygon>& polys)
             }
     }
 }
+
+static double g_prof[8]; static int g_profN = 0; static u64 g_profT; static int g_profI;
+#define PROF_BEGIN() do { g_profT = Platform::GetUSCount(); g_profI = 0; } while (0)
+#define PROF_MARK(x, name) do { u64 _t = Platform::GetUSCount(); g_prof[g_profI++] += _t - g_profT; g_profT = _t; } while (0)
+#define PROF_END() do { if (++g_profN == 200 && getenv("MELONDS_TESS_PROFILE")) { fprintf(stderr, "setup %.2f normals %.2f edges %.2f guard %.2f samples %.2f emit %.2f ms\n", g_prof[0]/200e3, g_prof[1]/200e3, g_prof[2]/200e3, g_prof[3]/200e3, g_prof[4]/200e3, g_prof[5]/200e3); for (double& d : g_prof) d = 0; g_profN = 0; } } while (0)
 
 static bool Eligible(const ShadowPolygon& p, const s32* proj)
 {
@@ -237,6 +264,7 @@ bool Tessellator::Run(const std::vector<ShadowPolygon>& polys, const std::vector
     while (level > 1 && numEligibleTris * level * level + numOther > MaxRenderPolygons)
         level--;
     if (level < 2) return false;
+    PROF_BEGIN();
 
     // --- triangles, welded in eye space
     Verts.clear(); Tris.clear(); Edges.clear();
@@ -272,6 +300,7 @@ bool Tessellator::Run(const std::vector<ShadowPolygon>& polys, const std::vector
         }
     }
 
+    PROF_MARK(7, "normals");
     // --- smoothed corner normals (faces within 60 degrees of each other)
     for (TTri& tri : Tris)
     {
@@ -295,6 +324,7 @@ bool Tessellator::Run(const std::vector<ShadowPolygon>& polys, const std::vector
         }
     }
 
+    PROF_MARK(5, "edges");
     // --- edges: shared boundary curves, so neighbouring patches meet exactly
     std::vector<int> triEdge(Tris.size() * 3);
     for (size_t ti = 0; ti < Tris.size(); ti++)
@@ -378,11 +408,13 @@ bool Tessellator::Run(const std::vector<ShadowPolygon>& polys, const std::vector
         }
     }
 
+    PROF_MARK(4, "ctrl");
     // proximity guard: an edge that would push into another surface lying
     // close over it (decals, grass fringes, faces painted on a body, thin
     // sheets) stays straight
-    GuardEdges(polys);
+    if (!getenv("MELONDS_NOGUARD")) GuardEdges(polys);
 
+    PROF_MARK(5, "guard");
     for (TEdge& e : Edges)
     {
         const double* A = e.EyeA; const double* B = e.EyeB;
@@ -409,9 +441,11 @@ bool Tessellator::Run(const std::vector<ShadowPolygon>& polys, const std::vector
         }
     }
 
+    PROF_MARK(7, "samples");
     // --- emit, in submission order
     const int N = level;
     std::vector<Vertex> grid((N + 1) * (N + 2) / 2);
+    std::vector<Vertex*> gridPtr(grid.size());
     auto gidx = [N](int i, int j) { return i * (N + 1) - (i * (i - 1)) / 2 + j; }; // i rows, j < N+1-i
 
     size_t ti = 0;
@@ -527,19 +561,23 @@ bool Tessellator::Run(const std::vector<ShadowPolygon>& polys, const std::vector
                 }
             }
 
+            if (!GPU.PrepareEnhancedVertices(grid.data(), (int)grid.size(), p, gridPtr.data())) return false;
+            auto emit = [&](int a, int b, int c) {
+                if (gridPtr[a] && gridPtr[b] && gridPtr[c])
+                    return GPU.EmitEnhancedTriFast(gridPtr[a], gridPtr[b], gridPtr[c], p);
+                Vertex tv[3] = { grid[a], grid[b], grid[c] };
+                return GPU.EmitEnhancedPolygon(tv, 3, p);
+            };
             for (int i = 0; i < N; i++)
             for (int j = 0; i + j < N; j++)
             {
-                Vertex tv[3] = { grid[gidx(i, j)], grid[gidx(i + 1, j)], grid[gidx(i, j + 1)] };
-                if (!GPU.EmitEnhancedPolygon(tv, 3, p)) return false;
-                if (i + j < N - 1)
-                {
-                    Vertex tw[3] = { grid[gidx(i + 1, j)], grid[gidx(i + 1, j + 1)], grid[gidx(i, j + 1)] };
-                    if (!GPU.EmitEnhancedPolygon(tw, 3, p)) return false;
-                }
+                if (!emit(gidx(i, j), gidx(i + 1, j), gidx(i, j + 1))) return false;
+                if (i + j < N - 1 && !emit(gidx(i + 1, j), gidx(i + 1, j + 1), gidx(i, j + 1))) return false;
             }
         }
     }
+    PROF_MARK(0, "emit");
+    PROF_END();
     return true;
 }
 

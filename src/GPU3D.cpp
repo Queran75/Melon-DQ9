@@ -149,6 +149,7 @@ GPU3D::GPU3D(melonDS::GPU& gpu) noexcept :
 {
     EnhPolygonRAM = std::make_unique<Polygon[]>(MaxRenderPolygons);
     EnhVertexRAM = std::make_unique<Vertex[]>(MaxRenderVertices);
+    EnhVertexZ = std::make_unique<s32[]>(MaxRenderVertices);
     ShadowPolys.reserve(4096);
     LoadEnhancementSettings();
 }
@@ -157,7 +158,7 @@ GPU3D::GPU3D(melonDS::GPU& gpu) noexcept :
 // when missing), then from environment variables for testing.
 void GPU3D::LoadEnhancementSettings() noexcept
 {
-    TessLevel = 3;
+    TessLevel = 2;
     TessShading = 0.6;
     TexFilter = 1;
 
@@ -193,6 +194,8 @@ void GPU3D::LoadEnhancementSettings() noexcept
     if (const char* env = getenv("MELONDS_TESS_SHADING")) TessShading = atof(env);
     if (const char* env = getenv("MELONDS_TEXFILTER")) TexFilter = atoi(env);
 }
+
+GPU3D::~GPU3D() noexcept = default;
 
 void Vertex::DoSavestate(Savestate* file) noexcept
 {
@@ -3067,11 +3070,28 @@ bool GPU3D::EmitEnhancedPolygon(Vertex* verts, int nverts, const ShadowPolygon& 
                         ClipCoordsEqual(&clipped[1], &clipped[2])))
         polytype = 1;
 
-    u32 savedattr = CurPolygonAttr;
-    CurPolygonAttr = sp.Attr;
-    nverts = ClipPolygon<true>(*this, clipped, nverts, 0);
-    CurPolygonAttr = savedattr;
-    if (nverts == 0) return true;
+    // most enhanced polygons lie fully inside the view volume: skip clipping
+    bool inside = true;
+    for (int i = 0; i < nverts && inside; i++)
+    {
+        const s32* P = clipped[i].Position;
+        s32 w = P[3];
+        if (P[0] > w || P[0] < -w || P[1] > w || P[1] < -w || P[2] > w || P[2] < -w) inside = false;
+    }
+    if (!inside)
+    {
+        u32 savedattr = CurPolygonAttr;
+        CurPolygonAttr = sp.Attr;
+        nverts = ClipPolygon<true>(*this, clipped, nverts, 0);
+        CurPolygonAttr = savedattr;
+        if (nverts == 0) return true;
+    }
+    else
+    {
+        // ClipPolygon also normalises the colour's fractional bits
+        for (int i = 0; i < nverts; i++)
+            for (int c = 0; c < 3; c++) { clipped[i].Color[c] &= ~0xFFF; clipped[i].Color[c] += 0xFFF; }
+    }
 
     if (EnhNumPolygons >= MaxRenderPolygons || EnhNumVertices + nverts > MaxRenderVertices)
         return false;
@@ -3184,13 +3204,133 @@ bool GPU3D::EmitEnhancedPolygon(Vertex* verts, int nverts, const ShadowPolygon& 
     return true;
 }
 
+// Fast path for subdivided patches: screen-space data computed once per
+// vertex, then shared by every triangle that uses it.
+bool GPU3D::PrepareEnhancedVertices(const Vertex* verts, int count, const ShadowPolygon& sp, Vertex** out) noexcept
+{
+    if (EnhNumVertices + count > MaxRenderVertices) return false;
+    const u32* vp = &ShadowViewports[sp.ViewportIndex * 6];
+    for (int i = 0; i < count; i++)
+    {
+        const s32* P = verts[i].Position;
+        s32 w = P[3];
+        if (w <= 0 || w > 0xFFFFFF || P[0] > w || P[0] < -w || P[1] > w || P[1] < -w || P[2] > w || P[2] < -w)
+        {
+            out[i] = nullptr;
+            continue;
+        }
+        u32 idx = EnhNumVertices++;
+        Vertex* vtx = &EnhVertexRAM[idx];
+        *vtx = verts[i];
+        for (int c = 0; c < 3; c++)
+        {
+            vtx->Color[c] = (vtx->Color[c] & ~0xFFF) + 0xFFF;
+            vtx->FinalColor[c] = vtx->Color[c] >> 12;
+            if (vtx->FinalColor[c]) vtx->FinalColor[c] = ((vtx->FinalColor[c] << 4) + 0xF);
+        }
+        u32 uw = w;
+        u32 posX = vtx->Position[0] + uw, posY = -vtx->Position[1] + uw, den = uw;
+        if (uw > 0xFFFF) { posX >>= 1; posY >>= 1; den >>= 1; }
+        den <<= 1;
+        vtx->FinalPosition[0] = (((posX * vp[4]) / den) + vp[0]) & 0x1FF;
+        vtx->FinalPosition[1] = (((posY * vp[5]) / den) + vp[3]) & 0xFF;
+        vtx->HiresPosition[0] = (((((s64)(vtx->Position[0] + w) * vp[4]) << 4) / (((s64)w) << 1)) + (vp[0] << 4)) & 0x1FFF;
+        vtx->HiresPosition[1] = (((((s64)(-vtx->Position[1] + w) * vp[5]) << 4) / (((s64)w) << 1)) + (vp[3] << 4)) & 0xFFF;
+        s32 z = ((((s64)vtx->Position[2] * 0x4000) / w) + 0x3FFF) * 0x200;
+        if (z < 0) z = 0; else if (z > 0xFFFFFF) z = 0xFFFFFF;
+        EnhVertexZ[idx] = z;
+        out[i] = vtx;
+    }
+    return true;
+}
+
+bool GPU3D::EmitEnhancedTriFast(Vertex* v0, Vertex* v1, Vertex* v2, const ShadowPolygon& sp) noexcept
+{
+    s64 normalX = ((s64)(v0->Position[1]-v1->Position[1]) * (v2->Position[3]-v1->Position[3]))
+        - ((s64)(v0->Position[3]-v1->Position[3]) * (v2->Position[1]-v1->Position[1]));
+    s64 normalY = ((s64)(v0->Position[3]-v1->Position[3]) * (v2->Position[0]-v1->Position[0]))
+        - ((s64)(v0->Position[0]-v1->Position[0]) * (v2->Position[3]-v1->Position[3]));
+    s64 normalZ = ((s64)(v0->Position[0]-v1->Position[0]) * (v2->Position[1]-v1->Position[1]))
+        - ((s64)(v0->Position[1]-v1->Position[1]) * (v2->Position[0]-v1->Position[0]));
+    while ((((normalX>>31) ^ (normalX>>63)) != 0) || (((normalY>>31) ^ (normalY>>63)) != 0) ||
+           (((normalZ>>31) ^ (normalZ>>63)) != 0))
+    { normalX >>= 4; normalY >>= 4; normalZ >>= 4; }
+    s64 dot = ((s64)v1->Position[0] * normalX) + ((s64)v1->Position[1] * normalY) + ((s64)v1->Position[3] * normalZ);
+    bool facingview = (dot <= 0);
+    if (dot < 0) { if (!(sp.Attr & (1<<7))) return true; }
+    else if (dot > 0) { if (!(sp.Attr & (1<<6))) return true; }
+
+    Vertex* vs[3] = {v0, v1, v2};
+    if (!(sp.Attr & (1<<13)))
+    {
+        bool zerodot = v0->FinalPosition[0] == v1->FinalPosition[0] && v0->FinalPosition[0] == v2->FinalPosition[0] &&
+                       v0->FinalPosition[1] == v1->FinalPosition[1] && v0->FinalPosition[1] == v2->FinalPosition[1];
+        if (zerodot && (u32)v0->Position[3] > sp.ZeroDotWLimit) return true;
+    }
+    if (EnhNumPolygons >= MaxRenderPolygons) return false;
+
+    Polygon* poly = &EnhPolygonRAM[EnhNumPolygons++];
+    poly->NumVertices = 3;
+    poly->Attr = sp.Attr;
+    poly->TexParam = sp.TexParam;
+    poly->TexPalette = sp.TexPalette;
+    poly->Degenerate = false;
+    poly->FacingView = facingview;
+    u32 texfmt = (sp.TexParam >> 26) & 0x7;
+    u32 polyalpha = (sp.Attr >> 16) & 0x1F;
+    poly->Translucent = (texfmt == 1 || texfmt == 6) || (polyalpha > 0 && polyalpha < 31);
+    poly->IsShadowMask = ((sp.Attr & 0x3F000030) == 0x00000030);
+    poly->IsShadow = ((sp.Attr & 0x30) == 0x30) && !poly->IsShadowMask;
+    if (!poly->Translucent) EnhNumOpaque++;
+    poly->Type = 0;
+
+    u32 vtop = 0, vbot = 0, wsize = 0;
+    s32 ytop = 192, ybot = 0, xtop = 256, xbot = 0;
+    for (int i = 0; i < 3; i++)
+    {
+        Vertex* vtx = vs[i];
+        poly->Vertices[i] = vtx;
+        if (vtx->FinalPosition[1] < ytop) { xtop = vtx->FinalPosition[0]; ytop = vtx->FinalPosition[1]; vtop = i; }
+        if (vtx->FinalPosition[1] > ybot || (vtx->FinalPosition[1] == ybot && vtx->FinalPosition[0] > xbot))
+        { xbot = vtx->FinalPosition[0]; ybot = vtx->FinalPosition[1]; vbot = i; }
+        u32 w = (u32)vtx->Position[3];
+        while ((w >> wsize) && (wsize < 32)) wsize += 4;
+    }
+    poly->VTop = vtop; poly->VBottom = vbot;
+    poly->YTop = ytop; poly->YBottom = ybot;
+    poly->XTop = xtop; poly->XBottom = xbot;
+    if (ybot > 192) poly->Degenerate = true;
+    poly->SortKey = (ybot << 8) | ytop;
+    if (poly->Translucent) poly->SortKey |= 0x10000;
+    poly->WBuffer = (FlushAttributes & 0x2);
+    for (int i = 0; i < 3; i++)
+    {
+        Vertex* vtx = vs[i];
+        s32 w, wshifted;
+        if (wsize < 16) { w = vtx->Position[3] << (16 - wsize); wshifted = w >> (16 - wsize); }
+        else            { w = vtx->Position[3] >> (wsize - 16); wshifted = w << (wsize - 16); }
+        poly->FinalZ[i] = (FlushAttributes & 0x2) ? std::min(std::max(wshifted, 0), 0xFFFFFF) : EnhVertexZ[vtx - &EnhVertexRAM[0]];
+        poly->FinalW[i] = w;
+    }
+    return true;
+}
+
 void GPU3D::BuildEnhancedFrame() noexcept
 {
     EnhNumPolygons = 0; EnhNumVertices = 0; EnhNumOpaque = 0;
 
-    Tessellator tess(*this);
+    static double accum = 0; static int frames = 0; static bool prof = getenv("MELONDS_TESS_PROFILE") != nullptr;
+    u64 t0 = prof ? Platform::GetUSCount() : 0;
+    if (!Tess) Tess = std::make_unique<Tessellator>(*this);
+    Tessellator& tess = *Tess;
     tess.Shading = TessShading;
-    if (!tess.Run(ShadowPolys, ShadowProj, TessLevel))
+    bool ok = tess.Run(ShadowPolys, ShadowProj, TessLevel);
+    if (prof)
+    {
+        accum += Platform::GetUSCount() - t0; frames++;
+        if (frames == 300) { fprintf(stderr, "tess: %.2f ms/frame, %u in -> %u polys\n", accum / frames / 1000.0, (u32)ShadowPolys.size(), EnhNumPolygons); accum = 0; frames = 0; }
+    }
+    if (!ok)
         return; // keep the hardware list
 
     // same ordering rules as the hardware list

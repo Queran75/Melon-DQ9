@@ -115,13 +115,14 @@ struct Polygon
 
 class Renderer3D;
 class NDS;
+class Tessellator;
 
 class GPU3D
 {
     friend class Tessellator;
 public:
     GPU3D(melonDS::GPU& gpu) noexcept;
-    ~GPU3D() noexcept = default;
+    ~GPU3D() noexcept;
     void Reset() noexcept;
 
     void DoSavestate(Savestate* file) noexcept;
@@ -174,6 +175,8 @@ private:
     void RecordShadowPolygon(int nverts) noexcept;
     void BuildEnhancedFrame() noexcept;
     bool EmitEnhancedPolygon(Vertex* verts, int nverts, const ShadowPolygon& sp) noexcept;
+    bool PrepareEnhancedVertices(const Vertex* verts, int count, const ShadowPolygon& sp, Vertex** out) noexcept;
+    bool EmitEnhancedTriFast(Vertex* v0, Vertex* v1, Vertex* v2, const ShadowPolygon& sp) noexcept;
 public:
     int TessLevel = 0; // 0 = off, N = each edge split in N
     bool RendererSupportsTess = false;
@@ -367,8 +370,10 @@ public:
     std::vector<ShadowPolygon> ShadowPolys;
     std::vector<s32> ShadowProj;      // 16 per entry
     std::vector<u32> ShadowViewports; // 6 per entry
+    std::unique_ptr<Tessellator> Tess;
     std::unique_ptr<Polygon[]> EnhPolygonRAM;
     std::unique_ptr<Vertex[]> EnhVertexRAM;
+    std::unique_ptr<s32[]> EnhVertexZ;
     u32 EnhNumPolygons = 0, EnhNumVertices = 0, EnhNumOpaque = 0;
 
     u32 FlushRequest = 0;

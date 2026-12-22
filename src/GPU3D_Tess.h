@@ -74,6 +74,11 @@ private:
 
     GPU3D& GPU;
 
+    struct BVHNode { double Lo[3], Hi[3]; int Left = -1, First = 0, Count = 0; };
+    std::vector<BVHNode> Nodes;
+    std::vector<double> BoxLo, BoxHi, Cent;
+    std::vector<int> Order;
+
     std::vector<TVert> Verts;
     std::vector<TTri> Tris;
     std::vector<TEdge> Edges;
